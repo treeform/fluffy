@@ -6,5 +6,5 @@ license       = "MIT"
 srcDir        = "src"
 
 requires "nim >= 2.2.4"
-requires "silky >= 0.0.1"
+requires "https://github.com/treeform/silky#d878cbcffab803e7ac540e77247071bfd287518b"
 requires "jsony >= 1.1.6"

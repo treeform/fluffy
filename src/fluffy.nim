@@ -1,13 +1,17 @@
 import
   std/[algorithm, hashes, math, os, random, strformat, tables],
-  bumpy, chroma, jsony, opengl, silky, vmath, windy,
+  bumpy, chroma, jsony, silky, vmath,
   fluffy/timelines
 
-let builder = newAtlasBuilder(1024, 4)
-builder.addDir("data/", "data/")
-builder.addFont("data/IBMPlexSans-Regular.ttf", "H1", 32.0)
-builder.addFont("data/IBMPlexSans-Regular.ttf", "Default", 18.0, subpixelSteps = 10)
-builder.write("dist/atlas.png")
+proc newTheme(): AtlasSources =
+  ## Keep the vector originals and font outlines for every zoom level.
+  const Typeface = "data/IBMPlexSans-Regular.ttf"
+  # A one-pixel gutter leaves room for every subpixel glyph at 25% zoom.
+  result = newAtlasSources(1024, 1)
+  result.addDir("data/", "data/")
+  result.addFont(Typeface, "H1", 32.0)
+  result.addFont(Typeface, "Default", 18.0, subpixelSteps = 10)
+
 let window = newWindow(
   "Fluffy Nim Profiler",
   ivec2(1200, 800),
@@ -17,7 +21,7 @@ let window = newWindow(
 makeContextCurrent(window)
 loadExtensions()
 
-let sk = newSilky(window, "dist/atlas.png")
+let sk = newSilky(window, newTheme())
 
 type
   AreaLayout = enum
@@ -141,13 +145,18 @@ var
   treemapNeedsUpdate = true
   eventSelfMems: seq[int]
 
-proc snapToPixels(rect: Rect): Rect =
-  ## Snap a rectangle to pixel boundaries.
+proc snapToPixels(bounds: Rect, scale: float32): Rect =
+  ## Snap shared edges to the display grid and keep tiny events visible.
+  let
+    left = round(bounds.x * scale)
+    top = round(bounds.y * scale)
+    right = round((bounds.x + bounds.w) * scale)
+    bottom = round((bounds.y + bounds.h) * scale)
   rect(
-    rect.x.round,
-    rect.y.round,
-    max(1, rect.w.round),
-    max(1, rect.h.round)
+    left / scale,
+    top / scale,
+    max(1, right - left) / scale,
+    max(1, bottom - top) / scale
   )
 
 proc movePanels*(area: Area, panels: seq[Panel])
@@ -277,7 +286,7 @@ proc split*(area: Area, layout: AreaLayout) =
 
 proc scan*(area: Area): (Area, AreaScan, Rect) =
   ## Scan the area to find the target under mouse.
-  let mousePos = window.mousePos.vec2
+  let mousePos = sk.mousePos
   var
     targetArea: Area
     areaScan: AreaScan
@@ -341,8 +350,10 @@ proc scan*(area: Area): (Area, AreaScan, Rect) =
   visit(rootArea)
   return (targetArea, areaScan, resRect)
 
-proc drawAreaRecursive(area: Area, r: Rect) =
-  area.rect = r.snapToPixels()
+proc drawAreaRecursive(area: Area, bounds: Rect) =
+  ## Draw panels and hit-test them on the same pixel grid.
+  let r = bounds.snapToPixels(sk.uiScale)
+  area.rect = r
 
   if area.areas.len > 0:
     let m = AreaMargin / 2
@@ -353,7 +364,7 @@ proc drawAreaRecursive(area: Area, r: Rect) =
       # Handle split resizing.
       let splitRect = rect(r.x, r.y + splitPos - 2, r.w, 4)
 
-      if dragArea == nil and window.mousePos.vec2.overlaps(splitRect):
+      if dragArea == nil and sk.mousePos.overlaps(splitRect):
         sk.cursor = Cursor(kind: ResizeUpDownCursor)
         if window.buttonPressed[MouseLeft]:
           dragArea = area
@@ -369,7 +380,7 @@ proc drawAreaRecursive(area: Area, r: Rect) =
 
       let splitRect = rect(r.x + splitPos - 2, r.y, 4, r.h)
 
-      if dragArea == nil and window.mousePos.vec2.overlaps(splitRect):
+      if dragArea == nil and sk.mousePos.overlaps(splitRect):
         sk.cursor = Cursor(kind: ResizeLeftRightCursor)
         if window.buttonPressed[MouseLeft]:
           dragArea = area
@@ -392,29 +403,31 @@ proc drawAreaRecursive(area: Area, r: Rect) =
     var x = r.x + 4
     sk.pushClipRect(rect(r.x, r.y, r.w - 2, AreaHeaderHeight))
     for i, panel in area.panels:
-      let textSize = sk.getTextSize("Default", panel.name)
-      let tabW = textSize.x + 16
-      let tabRect = rect(x, r.y + 4, tabW, AreaHeaderHeight - 4)
-
-      let isSelected = i == area.selectedPanelNum
-      let isHovered = window.mousePos.vec2.overlaps(tabRect)
+      let
+        textSize = sk.getTextSize("Default", panel.name)
+        tabW = textSize.x + 16
+        tabRect = rect(x, r.y + 4, tabW, AreaHeaderHeight - 4)
+        isSelected = i == area.selectedPanelNum
+        isHovered = sk.mousePos.overlaps(headerRect) and
+          sk.mousePos.overlaps(tabRect)
 
       # Handle Tab Clicks and Dragging.
       if isHovered:
         if window.buttonPressed[MouseLeft]:
           area.selectedPanelNum = i
           # Only start dragging if the mouse moves 10 pixels.
-          maybeDragStartPos = window.mousePos.vec2
+          maybeDragStartPos = sk.mousePos
           maybeDragPanel = panel
         elif window.buttonDown[MouseLeft] and dragPanel == panel:
           # Dragging started.
           discard
 
       if window.buttonDown[MouseLeft]:
-        if maybeDragPanel != nil and (maybeDragStartPos - window.mousePos.vec2).length() > 10:
-          dragPanel = maybeDragPanel
-          maybeDragStartPos = vec2(0, 0)
-          maybeDragPanel = nil
+        if maybeDragPanel != nil and
+          (maybeDragStartPos - sk.mousePos).length() > 10:
+            dragPanel = maybeDragPanel
+            maybeDragStartPos = vec2(0, 0)
+            maybeDragPanel = nil
       else:
         maybeDragStartPos = vec2(0, 0)
         maybeDragPanel = nil
@@ -438,20 +451,21 @@ proc drawAreaRecursive(area: Area, r: Rect) =
     let contentPos = vec2(contentRect.x, contentRect.y)
     let contentSize = vec2(contentRect.w, contentRect.h)
 
-    activePanel.draw(activePanel, frameId, contentPos, contentSize)
+    if contentSize.x > 0 and contentSize.y > 0:
+      activePanel.draw(activePanel, frameId, contentPos, contentSize)
 
 proc drawPanels() =
-  # Update Dragging Split.
+  ## Update split and tab drags before drawing the panels.
   if dragArea != nil:
     if not window.buttonDown[MouseLeft]:
       dragArea = nil
     else:
       if dragArea.layout == Horizontal:
         sk.cursor = Cursor(kind: ResizeUpDownCursor)
-        dragArea.split = (window.mousePos.vec2.y - dragArea.rect.y) / dragArea.rect.h
+        dragArea.split = (sk.mousePos.y - dragArea.rect.y) / dragArea.rect.h
       else:
         sk.cursor = Cursor(kind: ResizeLeftRightCursor)
-        dragArea.split = (window.mousePos.vec2.x - dragArea.rect.x) / dragArea.rect.w
+        dragArea.split = (sk.mousePos.x - dragArea.rect.x) / dragArea.rect.w
       dragArea.split = clamp(dragArea.split, 0.1, 0.9)
 
   # Update Dragging Panel.
@@ -463,7 +477,7 @@ proc drawPanels() =
       if targetArea != nil:
         case areaScan:
         of Header:
-          let (idx, _) = targetArea.getTabInsertInfo(window.mousePos.vec2)
+          let (idx, _) = targetArea.getTabInsertInfo(sk.mousePos)
           targetArea.insertPanel(dragPanel, idx)
         of Body:
           targetArea.movePanel(dragPanel)
@@ -493,22 +507,28 @@ proc drawPanels() =
       showDropHighlight = true
 
       if targetArea != nil and areaScan == Header:
-         let (_, highlightRect) = targetArea.getTabInsertInfo(window.mousePos.vec2)
-         dropHighlight = highlightRect
+        let (_, highlightRect) = targetArea.getTabInsertInfo(sk.mousePos)
+        dropHighlight = highlightRect
 
   # Draw Areas.
-  drawAreaRecursive(rootArea, rect(0, 1, window.size.x.float32, window.size.y.float32))
+  drawAreaRecursive(rootArea, rect(vec2(0, 0), sk.rootSize))
 
   # Draw Drop Highlight.
   if showDropHighlight and dragPanel != nil:
     sk.drawRect(dropHighlight.xy, dropHighlight.wh, rgbx(255, 255, 0, 100))
 
     # Draw dragging ghost.
-    let label = dragPanel.name
-    let textSize = sk.getTextSize("Default", label)
-    let size = textSize + vec2(16, 8)
-    sk.draw9Patch("tooltip.9patch", 4, window.mousePos.vec2 + vec2(10, 10), size, rgbx(255, 255, 255, 200))
-    discard sk.drawText("Default", label, window.mousePos.vec2 + vec2(18, 14), rgbx(255, 255, 255, 255))
+    let
+      label = dragPanel.name
+      size = sk.getTextSize("Default", label) + vec2(16, 8)
+      pos = sk.mousePos + vec2(10, 10)
+    sk.draw9Patch("tooltip.9patch", 4, pos, size, rgbx(255, 255, 255, 200))
+    discard sk.drawText(
+      "Default",
+      label,
+      pos + vec2(8, 4),
+      rgbx(255, 255, 255, 255)
+    )
 
 proc nameToColor(name: string): ColorRGBX =
   ## Map a name to a deterministic color from the palette.
@@ -582,9 +602,10 @@ proc span(event: TraceEvent): TraceSpan =
 proc drawTraceTimeline(panel: Panel, frameId: string, contentPos: Vec2, contentSize: Vec2) =
   ## Draw the trace timeline panel with ruler, events, and range selection.
   frame(frameId, contentPos, contentSize):
-    let mousePos = window.mousePos.vec2
-    let contentRect = rect(contentPos.x, contentPos.y, contentSize.x, contentSize.y)
-    let isMouseOver = mousePos.overlaps(contentRect)
+    sk.startCurrentChildren()
+    let
+      mousePos = sk.mousePos
+      isMouseOver = mousePos.overlaps(sk.clipRect)
     # Clip all drawing to the content area with a 2 pixel inset.
     let clipRect = rect(
       contentPos.x + 2, contentPos.y + 2,
@@ -670,6 +691,10 @@ proc drawTraceTimeline(panel: Panel, frameId: string, contentPos: Vec2, contentS
 
     const Height = 28.float
 
+    proc eventBounds(x, width, level: float): Rect =
+      ## Use the same physical pixels for drawing and selecting an event.
+      rect(at.x + x, at.y + level, width, Height).snapToPixels(sk.uiScale)
+
     # Handle range selection on ruler.
     let rulerRect = rect(contentPos.x, rulerY, contentSize.x, rulerHeight)
 
@@ -724,11 +749,11 @@ proc drawTraceTimeline(panel: Panel, frameId: string, contentPos: Vec2, contentS
       for i, event in trace.traceEvents:
         let eventSpan = event.span
         let x = (event.ts - firstTs) * scale + panPixels
-        let w = max(1, event.dur * scale)
+        let w = max(1.0 / sk.uiScale, event.dur * scale)
         let level = stack2.nestingDepth(eventSpan).float * Height + rulerHeight
 
         # Use 'at' offset to match drawing coordinates.
-        let eventRect = rect(at.x + x, at.y + level, w, Height)
+        let eventRect = eventBounds(x, w, level)
         if mousePos.overlaps(eventRect):
           clickedEventIndex = i
           clickedOnEvent = true
@@ -754,7 +779,7 @@ proc drawTraceTimeline(panel: Panel, frameId: string, contentPos: Vec2, contentS
     for i, event in trace.traceEvents:
       let eventSpan = event.span
       let x = (event.ts - firstTs) * scale + panPixels
-      let w = max(1, event.dur * scale)
+      let w = max(1.0 / sk.uiScale, event.dur * scale)
       let level = stack.nestingDepth(eventSpan).float * Height + rulerHeight
 
       # Only draw if visible in the viewport.
@@ -766,7 +791,7 @@ proc drawTraceTimeline(panel: Panel, frameId: string, contentPos: Vec2, contentS
           # Draw selection highlight.
           color = rgbx(200, 200, 200, 255)
 
-        let bounds = rect(at.x + x, at.y + level, w, Height).snapToPixels()
+        let bounds = eventBounds(x, w, level)
 
         if bounds.x == prevBounds.x and bounds.y == prevBounds.y and
           bounds.w == prevBounds.w and bounds.h == prevBounds.h:
@@ -1026,6 +1051,7 @@ proc computeTraceStats(): seq[EventStats] =
 proc drawTraceTable(panel: Panel, frameId: string, contentPos: Vec2, contentSize: Vec2) =
   ## Draw the trace statistics table panel with sortable columns.
   frame(frameId, contentPos, contentSize):
+    sk.startCurrentChildren()
     # Check if range has changed.
     let currentRange = (
       active: rangeSelectionActive,
@@ -1087,13 +1113,16 @@ proc drawTraceTable(panel: Panel, frameId: string, contentPos: Vec2, contentSize
     let memColX = sk.at.x + 640
     let selfMemColX = sk.at.x + 770
 
-    # Helper to draw header with click detection.
-    let mousePos = window.mousePos.vec2
-    let headerHeight = 20.0
-
-    proc drawHeaderColumn(label: string, colX: float, colWidth: float, columnId: string) =
-      let headerRect = rect(colX, headerY, colWidth, headerHeight)
-      let isHovered = mousePos.overlaps(headerRect)
+    proc drawHeaderColumn(
+      label: string,
+      colX, colWidth: float,
+      columnId: string
+    ) =
+      ## Only accept clicks on the visible portion of a column.
+      let
+        headerRect = rect(colX, headerY, colWidth, 20)
+        isHovered = sk.mousePos.overlaps(sk.clipRect) and
+          sk.mousePos.overlaps(headerRect)
 
       # Detect clicks on header.
       if isHovered and window.buttonPressed[MouseLeft]:
@@ -1253,9 +1282,10 @@ proc computeTreemap() =
 proc drawMemoryTreemap(panel: Panel, frameId: string, contentPos: Vec2, contentSize: Vec2) =
   ## Draw a treemap visualization of memory allocations.
   frame(frameId, contentPos, contentSize):
-    let mousePos = window.mousePos.vec2
-    let contentRect = rect(contentPos.x, contentPos.y, contentSize.x, contentSize.y)
-    let isMouseOver = mousePos.overlaps(contentRect)
+    sk.startCurrentChildren()
+    let
+      mousePos = sk.mousePos
+      isMouseOver = mousePos.overlaps(sk.clipRect)
     # Recompute treemap data when range selection changes.
     let currentRange = (
       active: rangeSelectionActive,
@@ -1310,8 +1340,7 @@ proc drawMemoryTreemap(panel: Panel, frameId: string, contentPos: Vec2, contentS
       let itemRects = layoutSquarified(itemValues, innerRect)
       # Draw item rectangles.
       for i in 0..<treemapGroups[gi].items.len:
-        let r = itemRects[i].snapToPixels()
-        if r.w < 1 or r.h < 1: continue
+        let r = itemRects[i].snapToPixels(sk.uiScale)
         # Highlight selected event in gray like the timeline.
         let isSelected = treemapGroups[gi].items[i].eventIndex == selectedEventIndex
         let drawColor = if isSelected: rgbx(200, 200, 200, 255) else: color
@@ -1324,7 +1353,7 @@ proc drawMemoryTreemap(panel: Panel, frameId: string, contentPos: Vec2, contentS
           hoveredEvent = treemapGroups[gi].items[i].eventIndex
           hoveredRect = r
       # Draw group outline.
-      let gr = gRect.snapToPixels()
+      let gr = gRect.snapToPixels(sk.uiScale)
       sk.drawRect(gr.xy, vec2(gr.w, 1), rgbx(0, 0, 0, 255))
       sk.drawRect(gr.xy, vec2(1, gr.h), rgbx(0, 0, 0, 255))
       sk.drawRect(vec2(gr.x + gr.w - 1, gr.y), vec2(1, gr.h), rgbx(0, 0, 0, 255))
@@ -1414,19 +1443,22 @@ proc initRootArea() =
   rootArea.areas[1].areas[1].addPanel("Memory", drawMemoryTreemap)
 
 window.onFrame = proc() =
+  ## Adjust the UI scale before laying out the profiler.
   # Check for reload keys (F5 or Ctrl+R).
   if window.buttonPressed[KeyF5] or (window.buttonDown[KeyLeftControl] and window.buttonPressed[KeyR]):
     loadTraceFile(traceFilePath)
 
-  sk.beginUI(window, window.size)
+  sk.handleZoom(window)
+  sk.beginUi(window, window.size)
 
   # Background.
-  sk.drawRect(vec2(0, 0), window.size.vec2, BackgroundColor)
+  sk.drawRect(vec2(0, 0), sk.rootSize, BackgroundColor)
 
   # Reset cursor.
   sk.cursor = Cursor(kind: ArrowCursor)
 
-  drawPanels()
+  ui:
+    drawPanels()
 
   # let ms = sk.avgFrameTime * 1000
   # sk.at = sk.pos + vec2(sk.size.x - 600, 2)
