@@ -801,8 +801,14 @@ proc drawTraceTimeline(panel: Panel, frameId: string, contentPos: Vec2, contentS
         else:
           prevBounds = bounds
           sk.drawRect(bounds.xy, bounds.wh, color)
-          if w > 30:
-            discard sk.drawText("Default", event.name, at + vec2(x, level), rgbx(255, 255, 255, 255), maxWidth = w)
+          if bounds.w > 30 and
+            sk.getTextSize("Default", event.name).x <= bounds.w - 8:
+              discard sk.drawText(
+                "Default",
+                event.name,
+                bounds.xy + vec2(4, 2),
+                rgbx(255, 255, 255, 255)
+              )
 
         # Track hover on visible events.
         if isMouseOver and mousePos.overlaps(bounds):
@@ -1359,16 +1365,20 @@ proc drawMemoryTreemap(panel: Panel, frameId: string, contentPos: Vec2, contentS
       sk.drawRect(vec2(gr.x + gr.w - 1, gr.y), vec2(1, gr.h), rgbx(0, 0, 0, 255))
       sk.drawRect(vec2(gr.x, gr.y + gr.h - 1), vec2(gr.w, 1), rgbx(0, 0, 0, 255))
       # Draw group label.
-      if gRect.w > 50 and gRect.h > 18:
-        let label = treemapGroups[gi].name & " " &
-          formatBytes(treemapGroups[gi].totalValue.int)
-        discard sk.drawText(
-          "Default",
-          label,
-          vec2(gRect.x + 4, gRect.y + 2),
-          rgbx(255, 255, 255, 255),
-          maxWidth = gRect.w - 8
-        )
+      if gr.w > 50 and gr.h > 18:
+        let
+          name = treemapGroups[gi].name
+          label = name & " " & formatBytes(treemapGroups[gi].totalValue.int)
+        for text in [label, name]:
+          let size = sk.getTextSize("Default", text)
+          if size.x <= gr.w - 8 and size.y <= gr.h - 4:
+            discard sk.drawText(
+              "Default",
+              text,
+              gr.xy + vec2(4, 2),
+              rgbx(255, 255, 255, 255)
+            )
+            break
     # Draw hover highlight on top.
     if hoveredEvent >= 0:
       sk.drawRect(hoveredRect.xy, hoveredRect.wh, rgbx(128, 128, 128, 128))
